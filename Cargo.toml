@@ -1,19 +1,58 @@
 [package]
-name = "kde-tablet-monitor"
-version = "0.2.0"
+name = "kde-second-screen"
+version = "0.3.0"
 edition = "2021"
+description = "Turn a Samsung tablet (Smart View / Second Screen / stock Miracast) into an extended KDE Plasma monitor over Wi-Fi Direct or Miracast over Infrastructure (MICE)"
+
+[[bin]]
+name = "kde-second-screen"
+path = "src/main.rs"
+
+[features]
+default = []
 
 [dependencies]
+# GUI
 eframe = "0.31"
-pipewire = "0.10"
-ffmpeg-next = "8.1"
+egui = "0.31"
+
+# Async runtime
 tokio = { version = "1", features = ["full"] }
+
+# D-Bus (NetworkManager P2P, wpa_supplicant WFDIEs, portal)
 zbus = { version = "5", features = ["tokio"] }
 zvariant = "5"
+
+# PipeWire screencast capture
+pipewire = "0.10"
+
+# Video encoding via FFmpeg C bindings
+# Choice: ffmpeg-next over subprocess ffmpeg for zero-copy frame handoff,
+# direct encoder option control, and no process management overhead.
+ffmpeg-next = "8.1"
+
+# Config serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-anyhow = "1"
+
+# Async stream utilities (D-Bus signal streams)
 futures-util = "0.3"
+
+# Buffer manipulation for RTSP/RTP framing
+bytes = "1"
+
+# Misc
 rand = "0.8"
-mdns-sd = "0.13"
 uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+
+# mDNS/DNS-SD discovery for Miracast over Infrastructure (MICE) sinks
+mdns-sd = "0.13"

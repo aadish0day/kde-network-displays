@@ -30,6 +30,7 @@ impl Encoder {
         bitrate: u64,
         framerate: u32,
         encoder_name: &str,
+        negotiated_profile: Option<&str>,
     ) -> anyhow::Result<Self> {
         ffmpeg::init()?;
 
@@ -50,6 +51,9 @@ impl Encoder {
         vid.set_time_base((1, framerate as i32 * 1000));
         vid.set_frame_rate(Some((framerate as i32, 1)));
 
+        // Use negotiated profile if provided, otherwise default to baseline
+        let profile_str = negotiated_profile.unwrap_or("baseline");
+
         let mut opts = Dictionary::new();
 
         if encoder_name.starts_with("h264_vaapi") {
@@ -61,11 +65,11 @@ impl Encoder {
             opts.set("zerolatency", "1");
             opts.set("rc", "cbr");
             opts.set("b_ref_mode", "0");
-            opts.set("profile", "baseline");
+            opts.set("profile", profile_str);
         } else {
             opts.set("preset", "ultrafast");
             opts.set("tune", "zerolatency");
-            opts.set("profile", "baseline");
+            opts.set("profile", profile_str);
             opts.set("g", &framerate.to_string());
             opts.set("qmin", "10");
             opts.set("qmax", "50");
@@ -97,6 +101,27 @@ impl Encoder {
             output_height: height,
             frame_count: 0,
         })
+    }
+
+    /// Create encoder with automatic fallback to software x264.
+    pub fn new_with_fallback(
+        width: u32,
+        height: u32,
+        bitrate: u64,
+        framerate: u32,
+        encoder_name: &str,
+        negotiated_profile: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        match Self::new(width, height, bitrate, framerate, encoder_name, negotiated_profile) {
+            Ok(enc) => Ok(enc),
+            Err(e) if encoder_name != "libx264" => {
+                tracing::warn!(
+                    "Hardware encoder '{encoder_name}' failed ({e:#}), falling back to libx264"
+                );
+                Self::new(width, height, bitrate, framerate, "libx264", negotiated_profile)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn encode(&mut self, frame: &CapturedFrame) -> anyhow::Result<Option<EncodedPacket>> {

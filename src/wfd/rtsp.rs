@@ -4,17 +4,16 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tokio::sync::{mpsc, Mutex};
+use tracing::{debug, error, info, warn};
 
-use crate::config::StreamConfig;
+use crate::config::Config;
 use crate::encoder::EncodedPacket;
 use crate::wfd::params::{
-    format_audio_codec, format_rtp_ports, format_video_formats, m3_query_body,
-    parse_video_formats,
+    format_rtp_ports, format_video_formats, m3_query_body, none_audio_codecs, parse_video_formats,
 };
 use crate::wfd::stream::WfdRtpStream;
-use crate::wfd::{AudioCodec, AudioCodecType, H264Profile, Resolution, VideoCodec, WfdParams};
+use crate::wfd::{H264Profile, Resolution, VideoCodec, WfdParams};
 
 #[derive(Debug, Clone)]
 pub struct RtspRequest {
@@ -64,8 +63,24 @@ pub struct NegotiatedParams {
     pub rtp_port: u16,
 }
 
+/// Discrete M1–M5 handshake steps, surfaced to the UI so a failed Samsung
+/// handshake is diagnosable ("stalled at M3" vs "stalled at M4" point to
+/// different problems — capability mismatch vs. format rejection).
+#[derive(Debug, Clone)]
+pub enum RtspStepUpdate {
+    WaitingForSink,
+    M1OptionsReceived,
+    M2OptionsSent,
+    M3CapabilityExchange,
+    M4FormatNegotiated { resolution: String },
+    M5TriggerSetup,
+    SetupComplete,
+    PlayStarted,
+    Error(String),
+}
+
 pub struct WfdRtspDaemon {
-    config: StreamConfig,
+    config: Config,
     _sink_addr: String,
     params: WfdParams,
     _rtp_stream: Option<WfdRtpStream>,
@@ -75,14 +90,22 @@ pub struct WfdRtspDaemon {
 }
 
 impl WfdRtspDaemon {
-    pub fn new(config: StreamConfig, sink_addr: String) -> Self {
+    pub fn new(config: &Config, sink_addr: String) -> Self {
         let rtp_port = config.rtp_port;
+        // Advertise a conservative, known-Samsung-compatible capability set:
+        // H.264 Constrained Baseline (0x01) up to level 3.2, CEA 1280x720p30
+        // and 1920x1080p30. This is the superset we validate the sink's M4
+        // choice against (see `validate_sink_video_formats`).
+        let advertised = vec![
+            "00 00 01 20 000000A0 00000000 00000000 00 0000 0000 00 none none".to_string(),
+        ];
         Self {
-            config,
+            config: config.clone(),
             _sink_addr: sink_addr,
             params: WfdParams {
                 primary_rtp_port: rtp_port,
                 secondary_rtp_port: rtp_port + 1,
+                advertised_video_formats: advertised,
                 ..Default::default()
             },
             _rtp_stream: None,
@@ -93,7 +116,7 @@ impl WfdRtspDaemon {
     }
 
     #[allow(dead_code)]
-    pub fn config(&self) -> &StreamConfig {
+    pub fn config(&self) -> &Config {
         &self.config
     }
 
@@ -103,7 +126,7 @@ impl WfdRtspDaemon {
     }
 
     pub async fn start_server(&mut self, packet_rx: tokio::sync::mpsc::Receiver<EncodedPacket>) {
-        let server_port = self.config.wfd_port;
+        let server_port = self.config.rtsp_port;
         let sink_addr = self._sink_addr.clone();
         let params = self.params.clone();
 
@@ -124,10 +147,12 @@ impl WfdRtspDaemon {
         let sink_addr = self._sink_addr.clone();
         let params = self.params.clone();
         let packet_rx = Arc::new(Mutex::new(Some(packet_rx)));
-        let peer_addr = stream.peer_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+        let peer_addr = stream.peer_addr().unwrap_or_else(|_| {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)), 0)
+        });
 
         let server_task = tokio::spawn(async move {
-            handle_sink_connection(stream, peer_addr, &params, &sink_addr, packet_rx).await;
+            handle_sink_connection(stream, peer_addr, &params, &sink_addr, packet_rx, ServerPhase::AwaitingSetup).await;
         });
 
         self._server_handle = Some(server_task);
@@ -188,9 +213,6 @@ fn format_rtsp_response(resp: &RtspResponse) -> String {
     for (k, v) in &resp.headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !resp.body.is_empty() {
-        out.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
-    }
     out.push_str("\r\n");
     if !resp.body.is_empty() {
         out.push_str(&resp.body);
@@ -202,9 +224,6 @@ fn format_rtsp_request(req: &RtspRequest) -> String {
     let mut out = format!("{} {} RTSP/1.0\r\n", req.method, req.uri);
     for (k, v) in &req.headers {
         out.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !req.body.is_empty() {
-        out.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }
     out.push_str("\r\n");
     if !req.body.is_empty() {
@@ -337,7 +356,7 @@ async fn rtsp_server(
         let packet_rx = packet_rx.clone();
 
         tokio::spawn(async move {
-            handle_sink_connection(stream, addr, &params, &sink_addr, packet_rx).await;
+            handle_sink_connection(stream, addr, &params, &sink_addr, packet_rx, ServerPhase::AwaitingOptions).await;
         });
     }
 }
@@ -348,11 +367,15 @@ async fn handle_sink_connection(
     params: &WfdParams,
     sink_addr: &str,
     packet_rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<EncodedPacket>>>>,
+    initial_phase: ServerPhase,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let session_id = generate_session_id();
     let mut client_port: Option<u16> = None;
+    // Track handshake phase so we can reject out-of-order sink requests
+    // (the classic "Samsung silently stalls at a step" failure mode).
+    let mut phase = initial_phase;
 
     let mut rtp_stream: Option<WfdRtpStream> = None;
     let mut rtp_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -409,10 +432,33 @@ async fn handle_sink_connection(
         }
 
         let mut full_req = request;
+        debug!("←← RAW RTSP REQUEST (server side) ←←\n{buf}{body}");
         full_req.body = body;
 
-        info!("RTSP request: {} {} from {addr}", full_req.method, full_req.uri);
         let cseq = full_req.headers.get("CSeq").cloned().unwrap_or_else(|| "1".to_string());
+
+        // Enforce M1–M5 request ordering. A sink that jumps ahead (e.g. PLAY
+        // before SETUP) is rejected with 461 and the connection is dropped.
+        match phase.on_request(&full_req.method) {
+            Some(next) => phase = next,
+            None => {
+                warn!(
+                    "Rejecting out-of-order RTSP method '{}' in phase {phase:?} from {addr}",
+                    full_req.method
+                );
+                let mut resp = RtspResponse {
+                    status_code: 461,
+                    reason: "Unsupported Transport".to_string(),
+                    headers: HashMap::new(),
+                    body: String::new(),
+                };
+                resp.headers.insert("CSeq".to_string(), cseq.clone());
+                let _ = writer.write_all(format_rtsp_response(&resp).as_bytes()).await;
+                return;
+            }
+        }
+
+        info!("RTSP request: {} {} from {addr}", full_req.method, full_req.uri);
 
         match full_req.method.as_str() {
             "OPTIONS" => {
@@ -447,10 +493,17 @@ async fn handle_sink_connection(
                 let _ = writer.write_all(format_rtsp_response(&resp).as_bytes()).await;
 
                 let dest = format!("{sink_addr}:{cp}");
+                let dest_addr = match dest.parse::<std::net::SocketAddr>() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        error!("Invalid RTP destination '{dest}': {e}");
+                        continue;
+                    }
+                };
                 match WfdRtpStream::connect(
-                    dest.parse().unwrap(),
+                    dest_addr,
                     sp,
-                    crate::wfd::RTP_AVP_PAYLOAD_H264,
+                    crate::wfd::RTP_AVP_PAYLOAD_MP2T,
                 )
                 .await
                 {
@@ -507,6 +560,31 @@ async fn handle_sink_connection(
                 let _ = writer.write_all(format_rtsp_response(&resp).as_bytes()).await;
             }
             "SET_PARAMETER" => {
+                // Samsung-critical: if the sink tries to impose a
+                // wfd_video_formats value we never advertised, reject it. A
+                // format mismatch here is a known freeze/refusal trigger.
+                if let Some(line) = full_req
+                    .body
+                    .lines()
+                    .find(|l| l.trim_start().starts_with("wfd_video_formats:"))
+                {
+                    let val = line
+                        .trim_start()
+                        .trim_start_matches("wfd_video_formats:")
+                        .trim();
+                    if !validate_sink_video_formats(&params.advertised_video_formats, val) {
+                        warn!("Rejecting sink-imposed wfd_video_formats we never advertised: {val}");
+                        let mut resp = RtspResponse {
+                            status_code: 461,
+                            reason: "Unsupported Transport".to_string(),
+                            headers: HashMap::new(),
+                            body: String::new(),
+                        };
+                        resp.headers.insert("CSeq".to_string(), cseq.clone());
+                        let _ = writer.write_all(format_rtsp_response(&resp).as_bytes()).await;
+                        return;
+                    }
+                }
                 let mut resp = build_set_parameter_response();
                 resp.headers.insert("CSeq".to_string(), cseq);
                 let _ = writer.write_all(format_rtsp_response(&resp).as_bytes()).await;
@@ -556,6 +634,7 @@ async fn send_request(
 ) -> anyhow::Result<()> {
     req.headers.insert("CSeq".to_string(), cseq.to_string());
     let raw = format_rtsp_request(req);
+    debug!("→→ RAW RTSP REQUEST →→\n{raw}");
     writer.write_all(raw.as_bytes()).await?;
     writer.flush().await?;
     info!("Sent: {} {} (CSeq: {})", req.method, req.uri, cseq);
@@ -615,6 +694,8 @@ async fn read_response(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -
         String::new()
     };
 
+    debug!("←← RAW RTSP RESPONSE ←←\n{buf}{body}");
+
     Ok(RtspResponse {
         status_code,
         reason,
@@ -628,8 +709,9 @@ async fn read_response(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -
 pub async fn wfd_negotiate(
     stream: TcpStream,
     local_ip: &str,
-    config: &StreamConfig,
+    config: &Config,
     params: &WfdParams,
+    step_tx: mpsc::UnboundedSender<RtspStepUpdate>,
 ) -> Result<(NegotiatedParams, TcpStream), String> {
     let peer_addr = stream.peer_addr().map_err(|e| format!("Failed to get peer address: {e}"))?;
     info!("RTSP connection active with peer at {peer_addr}");
@@ -653,6 +735,7 @@ pub async fn wfd_negotiate(
     cseq += 1;
     let _m1_resp = read_response(&mut reader).await.map_err(|e| format!("M1 read failed: {e}"))?;
     info!("M1 response: {} {}", _m1_resp.status_code, _m1_resp.reason);
+    let _ = step_tx.send(RtspStepUpdate::M1OptionsReceived);
 
     // ── M2: Wait for sink OPTIONS ──
     info!("Waiting for sink OPTIONS...");
@@ -681,6 +764,7 @@ pub async fn wfd_negotiate(
                 .write_all(format_rtsp_response(&m2_resp).as_bytes())
                 .await
                 .map_err(|e| format!("M2 response write failed: {e}"))?;
+            let _ = step_tx.send(RtspStepUpdate::M2OptionsSent);
         }
     }
 
@@ -701,6 +785,7 @@ pub async fn wfd_negotiate(
     cseq += 1;
     let m3_resp = read_response(&mut reader).await.map_err(|e| format!("M3 read failed: {e}"))?;
     info!("M3 response: {} {} ({} chars body)", m3_resp.status_code, m3_resp.reason, m3_resp.body.len());
+    let _ = step_tx.send(RtspStepUpdate::M3CapabilityExchange);
 
     // Parse sink video caps from M3 body → select best resolution
     let sink_codec = parse_sink_video_formats(&m3_resp.body)
@@ -746,13 +831,11 @@ pub async fn wfd_negotiate(
     };
 
     let video_descr = format_video_formats(&codec, &negotiated_res);
-    // Offer both LPCM 44.1kHz (0x01) and WFD-mandatory baseline LPCM 48kHz (0x02) stereo -> 0x00000003
-    let audio_descr = format_audio_codec(&AudioCodec {
-        codec_type: AudioCodecType::LPCM,
-        modes: 0x00000003,
-    });
+    // Explicit "no audio" — some sinks treat a missing audio line as malformed
+    // rather than "no audio". We never forward audio to the tablet.
+    let audio_descr = none_audio_codecs();
     let rtp_ports = format_rtp_ports(params.primary_rtp_port, params.secondary_rtp_port);
-    let presentation_url = format!("rtsp://{local_ip}:{}/wfd1.0/streamid=0", config.wfd_port);
+    let presentation_url = format!("rtsp://{local_ip}:{}/wfd1.0/streamid=0", config.rtsp_port);
 
     let m4_body = format!(
         "wfd_video_formats: {video_descr}\r\n\
@@ -778,6 +861,9 @@ pub async fn wfd_negotiate(
     cseq += 1;
     let _m4_resp = read_response(&mut reader).await.map_err(|e| format!("M4 read failed: {e}"))?;
     info!("M4 response: {} {}", _m4_resp.status_code, _m4_resp.reason);
+    let _ = step_tx.send(RtspStepUpdate::M4FormatNegotiated {
+        resolution: format!("{}x{}@{}", negotiated_res.width, negotiated_res.height, negotiated_res.fps),
+    });
 
     // ── M5: wfd_trigger_method: SETUP ──
     let m5_body = "wfd_trigger_method: SETUP\r\n".to_string();
@@ -796,6 +882,7 @@ pub async fn wfd_negotiate(
     cseq += 1;
     let _m5_resp = read_response(&mut reader).await.map_err(|e| format!("M5 read failed: {e}"))?;
     info!("M5 response: {} {}", _m5_resp.status_code, _m5_resp.reason);
+    let _ = step_tx.send(RtspStepUpdate::M5TriggerSetup);
 
     info!("WFD M1–M5 handshake complete. Negotiated {}x{}@{}",
         negotiated_res.width, negotiated_res.height, negotiated_res.fps);
@@ -867,4 +954,147 @@ fn resolution_bitpos_vesa(res: &Resolution) -> Option<u32> {
 }
 fn resolution_bitpos_hh(res: &Resolution) -> Option<u32> {
     crate::wfd::resolution_bitpos(1, res)
+}
+
+// ── M1–M5 handshake ordering enforcement ──
+//
+// The source runs the RTSP server but *drives* the M1–M5 exchange (sending
+// M1 OPTIONS, M3 GET_PARAMETER, M4/M5 SET_PARAMETER). The sink connects and
+// sends its own requests (M2 OPTIONS, then SETUP/PLAY) to our server. A sink
+// that fires requests out of order (e.g. PLAY before SETUP, or SETUP before
+// it has even seen our OPTIONS) is exactly the kind of broken client that
+// makes Samsung stall at a step with no visible error. We track the request
+// phase and reject anything that jumps ahead.
+
+/// Request phases seen from the perspective of our RTSP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerPhase {
+    /// Waiting for the sink's M2 OPTIONS.
+    AwaitingOptions,
+    /// OPTIONS seen; waiting for SETUP.
+    AwaitingSetup,
+    /// SETUP seen; waiting for PLAY.
+    AwaitingPlay,
+    /// PLAY seen; streaming.
+    Streaming,
+    /// TEARDOWN seen (or connection aborted).
+    TornDown,
+}
+
+impl ServerPhase {
+    /// Advance the phase given a received RTSP request method.
+    /// Returns `None` if the method is out of order for the current phase
+    /// (the caller should reject with an RTSP error and drop the connection).
+    pub fn on_request(self, method: &str) -> Option<ServerPhase> {
+        match (self, method) {
+            (ServerPhase::AwaitingOptions, "OPTIONS") => Some(ServerPhase::AwaitingSetup),
+            (ServerPhase::AwaitingOptions, "TEARDOWN") => Some(ServerPhase::TornDown),
+            // GET/SET_PARAMETER before OPTIONS is out of order.
+            (ServerPhase::AwaitingOptions, _) => None,
+
+            (ServerPhase::AwaitingSetup, "SETUP") => Some(ServerPhase::AwaitingPlay),
+            (ServerPhase::AwaitingSetup, "OPTIONS") => Some(ServerPhase::AwaitingSetup),
+            (ServerPhase::AwaitingSetup, "GET_PARAMETER") => Some(ServerPhase::AwaitingSetup),
+            (ServerPhase::AwaitingSetup, "SET_PARAMETER") => Some(ServerPhase::AwaitingSetup),
+            (ServerPhase::AwaitingSetup, "TEARDOWN") => Some(ServerPhase::TornDown),
+            (ServerPhase::AwaitingSetup, _) => None,
+
+            (ServerPhase::AwaitingPlay, "PLAY") => Some(ServerPhase::Streaming),
+            (ServerPhase::AwaitingPlay, "SETUP") => Some(ServerPhase::AwaitingPlay),
+            (ServerPhase::AwaitingPlay, "GET_PARAMETER") => Some(ServerPhase::AwaitingPlay),
+            (ServerPhase::AwaitingPlay, "SET_PARAMETER") => Some(ServerPhase::AwaitingPlay),
+            (ServerPhase::AwaitingPlay, "TEARDOWN") => Some(ServerPhase::TornDown),
+            (ServerPhase::AwaitingPlay, _) => None,
+
+            (ServerPhase::Streaming, "PLAY") => Some(ServerPhase::Streaming),
+            (ServerPhase::Streaming, "GET_PARAMETER") => Some(ServerPhase::Streaming),
+            (ServerPhase::Streaming, "SET_PARAMETER") => Some(ServerPhase::Streaming),
+            (ServerPhase::Streaming, "TEARDOWN") => Some(ServerPhase::TornDown),
+            (ServerPhase::Streaming, _) => None,
+
+            (ServerPhase::TornDown, _) => Some(ServerPhase::TornDown),
+        }
+    }
+}
+
+/// Validate that a `wfd_video_formats` *value* the sink imposes (in M4/M5
+/// SET_PARAMETER) is actually within the set we advertised. We parse the
+/// proposed value and require its profile/level/resolution bitmask to be a
+/// subset of one of the advertised entries.
+///
+/// Returns `true` if the value is acceptable (or we have nothing advertised to
+/// check against). Returns `false` if the sink demands a format we never
+/// offered — which on Samsung silently freezes the session.
+pub fn validate_sink_video_formats(advertised: &[String], proposed: &str) -> bool {
+    if advertised.is_empty() {
+        return true;
+    }
+    let proposed_codecs = parse_video_formats(proposed);
+    if proposed_codecs.is_empty() {
+        // The sink offered "none" or an empty format — accept; we'll fall back
+        // to our own selection.
+        return true;
+    }
+    for adv in advertised {
+        let adv_codecs = parse_video_formats(adv);
+        for adv_c in &adv_codecs {
+            for prop in &proposed_codecs {
+                let profile_ok = prop.profile == adv_c.profile;
+                let level_ok = prop.level <= adv_c.level;
+                let res_subset = (prop.cea_sup & adv_c.cea_sup) == prop.cea_sup
+                    && (prop.vesa_sup & adv_c.vesa_sup) == prop.vesa_sup
+                    && (prop.hh_sup & adv_c.hh_sup) == prop.hh_sup;
+                if profile_ok && level_ok && res_subset {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_handshake_in_order_accepted() {
+        let mut p = ServerPhase::AwaitingOptions;
+        p = p.on_request("OPTIONS").expect("OPTIONS should be accepted");
+        p = p.on_request("SETUP").expect("SETUP should be accepted");
+        p = p.on_request("PLAY").expect("PLAY should be accepted");
+        p = p.on_request("GET_PARAMETER").expect("keepalive allowed");
+        p = p.on_request("TEARDOWN").expect("TEARDOWN allowed");
+        assert_eq!(p, ServerPhase::TornDown);
+    }
+
+    #[test]
+    fn test_handshake_out_of_order_rejected() {
+        // PLAY before SETUP must be rejected.
+        assert!(ServerPhase::AwaitingSetup.on_request("PLAY").is_none());
+        // SETUP before OPTIONS must be rejected.
+        assert!(ServerPhase::AwaitingOptions.on_request("SETUP").is_none());
+        // PLAY before OPTIONS must be rejected.
+        assert!(ServerPhase::AwaitingOptions.on_request("PLAY").is_none());
+        // Any stray method before OPTIONS is rejected.
+        assert!(ServerPhase::AwaitingOptions.on_request("GET_PARAMETER").is_none());
+    }
+
+    #[test]
+    fn test_sink_format_validation() {
+        // Advertise a CBP L3.1 1080p30 / 720p60 capability string.
+        let adv = vec![
+            "00 00 10 00 00000001 00000000 00000000 00 0000 0000 00 none none".to_string(),
+        ];
+        // Sink chooses a format within it (same profile/level, subset of res).
+        let good = "00 00 10 00 00000001 00000000 00000000 00 0000 0000 00 none none";
+        assert!(validate_sink_video_formats(&adv, good));
+
+        // Sink demands a higher level than advertised -> reject.
+        let too_high = "00 00 01 40 000000A0 00000000 00000000 00 0000 0000 00 none none";
+        assert!(!validate_sink_video_formats(&adv, too_high));
+
+        // Empty advertised set => anything accepted (no enforcement).
+        assert!(validate_sink_video_formats(&[], too_high));
+    }
 }

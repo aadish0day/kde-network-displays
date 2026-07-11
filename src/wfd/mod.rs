@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-pub mod ie;
 pub mod params;
 pub mod rtsp;
 pub mod stream;
@@ -186,6 +185,10 @@ pub struct WfdParams {
     pub selected_codec: Option<VideoCodec>,
     pub selected_resolution: Option<Resolution>,
     pub idr_request_capable: bool,
+    /// The `wfd_video_formats` strings we advertised (M3/M4). Used to reject a
+    /// sink that tries to impose a format we never offered (a known Samsung
+    /// freeze/refusal trigger). Empty means "don't enforce".
+    pub advertised_video_formats: Vec<String>,
 }
 
 impl Default for WfdParams {
@@ -198,6 +201,7 @@ impl Default for WfdParams {
             selected_codec: None,
             selected_resolution: None,
             idr_request_capable: false,
+            advertised_video_formats: vec![],
         }
     }
 }
@@ -240,3 +244,26 @@ pub fn select_best_resolution(codec: &VideoCodec) -> Option<&'static Resolution>
 
 pub const RTP_AVP_PAYLOAD_MP2T: u8 = 33;
 pub const RTP_AVP_PAYLOAD_H264: u8 = 96;
+
+// ── WFD Protocol Constants ──
+
+/// Default RTSP control port per WFD specification.
+pub const WFD_DEFAULT_RTSP_PORT: u16 = 7236;
+
+/// WFD OUI for P2P beacon/probe frames (Wi-Fi Alliance, 00:1A:11).
+/// Note: `crate::wfd_ie::WFD_OUI` is the one actually used to build the IE; this
+/// duplicate is kept only for reference and kept in sync.
+pub const WFD_OUI: [u8; 3] = [0x00, 0x1A, 0x11];
+
+/// WFD OUI Type for WFD Information Element.
+pub const WFD_OUI_TYPE: u8 = 0x0A;
+
+/// Audio codec bitmask: no audio support.
+/// Used in negotiation when audio is not implemented.
+pub const WFD_AUDIO_NONE: u32 = 0x00000000;
+
+/// Audio codec bitmask: LPCM 48kHz stereo (mandatory baseline).
+pub const WFD_AUDIO_LPCM_48K: u32 = 0x00000001;
+
+/// Audio codec bitmask: LPCM 44.1kHz stereo.
+pub const WFD_AUDIO_LPCM_44K: u32 = 0x00000002;

@@ -1,172 +1,152 @@
-# KDE Network Display
+# KDE Second Screen
 
-Turn an Android tablet into a wireless second monitor for Arch Linux + KDE Plasma (Wayland).
+Turn a **Samsung tablet** (via its built-in **Smart View** Miracast receiver) into an
+**extended** KDE Plasma monitor over Wi-Fi Direct — no APK to install on the tablet.
+
+This is a spec-compliant Wi-Fi Display (WFD / Miracast) **source** for Linux. Samsung's
+Smart View speaks stock WFD, so a correct RTSP M1–M5 source plus a VKMS virtual output
+is all that's needed: the tablet's Smart View discovers the laptop, you tap to connect
+(PBC), and the tablet becomes a usable extended desktop you can drag windows onto — right
+beside your real display.
+
+> **Extend, not mirror.** By default the VKMS output is placed to the *right* of the
+> primary display (`extend_position` in `Config`). To mirror the laptop screen instead,
+> set `capture_target = PhysicalDisplay` — but that removes the VKMS / `kscreen-doctor`
+> steps entirely.
+
+## UI
+
+Modeled after GNOME Network Displays, with four pages:
+
+- **No Wi-Fi P2P Adapter Found**: shown when no WFD-capable adapter is discovered.
+- **Available Video Sinks**: discovered devices (your tablet); click to connect.
+- **Connecting / Streaming**: connection progress (each RTSP M-step by name) and live
+  stats (fps, bitrate, latency).
+- **Error**: error message with a Return button.
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────┐
-│           Laptop (Arch + KDE Wayland)         │
-│                                               │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐  │
-│  │ PipeWire  │──▶│ FFmpeg   │──▶│ TCP      │  │
-│  │ xdg-portal│   │ H.264    │   │ Server   │  │
-│  │ capture   │   │ encoder  │   │ :8888    │  │
-│  └──────────┘   └──────────┘   └────┬─────┘  │
-│       │                             │         │
-│  ┌────▼─────┐                        │         │
-│  │ VKMS     │                        │         │
-│  │ virtual  │◀── kscreen-doctor ─────┘         │
+┌─────────────────────────────────────────────┐
+│               Linux Machine                  │
+│                                              │
+│  ┌──────────┐   ┌───────────┐   ┌─────────┐ │
+│  │ PipeWire  │──▶│  FFmpeg   │──▶│  RTP/UDP │ │
+│  │ xdg-portal │   │  H.264    │   │  stream  │ │
+│  │  capture   │   │  encoder  │   │          │ │
+│  └──────────┘   └───────────┘   └────┬─────┘ │
+│       │                               │        │
+│  ┌────▼─────┐                         │        │
+│  │ VKMS     │◀── kscreen-doctor ───────┘        │
+│  │ virtual  │ (extend position)                │
 │  │ output   │                                  │
 │  └──────────┘                                  │
-└───────────────────────────────────┬───────────┘
-                                    │ TCP (Wi-Fi)
-                                    │ H.264 NALs
-                                    │
-┌───────────────────────────────────▼───────────┐
-│           Android Tablet                      │
-│                                               │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐  │
-│  │ TCP      │──▶│ MediaCodec│──▶│ Surface  │  │
-│  │ Client   │   │ Decoder   │   │ Render   │  │
-│  └──────────┘   └──────────┘   └──────────┘  │
-└──────────────────────────────────────────────-┘
+│       │                                        │
+│  ┌────▼─────┐   ┌───────────┐                  │
+│  │ P2P via   │──▶│   WFD     │                  │
+│  │ NetworkM. │   │  RTSP M1-M5│                 │
+│  │ + wpa_sup  │   │  + stream  │                │
+│  │  vendor IE │   │           │                 │
+│  └──────────┘  └───────────┘                   │
+└───────────────────────────────┬────────────────┘
+                                  │ Wi-Fi P2P + WFD (RTP/UDP)
+                                  ▼
+┌─────────────────────────────────────────────┐
+│   Samsung tablet (Smart View / stock Miracast) │
+│   discovered as a sink, connects via PBC.      │
+└─────────────────────────────────────────────┘
 ```
 
-## How Virtual Displays Work in KWin
-
-KWin on Wayland supports virtual outputs through **VKMS** (Virtual Kernel Mode Setting):
-
-1. **modprobe vkms** creates a virtual DRM device (`/dev/dri/card1`)
-2. KWin detects it as a physical output named `VKMS-1`
-3. **kscreen-doctor** enables it, sets a mode (resolution), and positions it
-4. Plasma treats it as a real monitor — extend desktop, set scale, etc.
-
-**Limitations:**
-- VKMS is a kernel module; must be loaded before KWin starts (or use hot-plug)
-- Dummy writes to system memory on every frame (no real encoder)
-- Performance matters for capture, not for VKMS itself
-- No dynamic `modprobe` without sudo
-
-**Alternative approach:** If you modify KWin, `DrmVirtualOutput` (`src/backends/drm/drm_virtual_output.h`) can be created at runtime via `OutputBackend::createVirtualOutput()`, but currently this is only accessible internally through the screencast plugin. No D-Bus API exists for runtime virtual output creation — you'd need to patch KWin.
-
-## Plasma Quirks Known
-
-| Quirk | Workaround |
-|-------|-----------|
-| VKMS detected as laptop panel → wrong light sensor behavior | Ignore or mask `iio-sensor-proxy` |
-| Scaling artifacts on VKMS output | Set scale to 1 or 2 in Display Settings |
-| VKMS refresh rate locked to 60 Hz | Acceptable for capture |
+WFD has two phases: (1) P2P connection via NetworkManager + `wpa_supplicant` vendor IE
+injection, then (2) WFD RTSP M1–M5 negotiation, then (3) RTP/UDP H.264 streaming.
 
 ## Setup
 
-### Arch Linux
-
 ```bash
-chmod +x setup.sh
-./setup.sh
+chmod +x setup.sh && ./setup.sh
 ```
 
 Or manually:
 
 ```bash
-sudo pacman -S pipewire pipewire-jack wireplumber xdg-desktop-portal \
-    xdg-desktop-portal-kde ffmpeg libva wayland rust cargo kscreen
-sudo modprobe vkms
-cargo build --release
+sudo pacman -S pipewire pipewire-jack ffmpeg libva kscreen networkmanager wpa_supplicant
+sudo modprobe vkms          # required for the virtual output
 ```
 
-### Android
+### Prerequisites (verify before suspecting code bugs)
 
-Open the `android/` directory in Android Studio, build and install on your tablet.
-
-Alternatively, build with Gradle:
-```bash
-cd android
-./gradlew assembleDebug
-adb install app/build/outputs/apk/debug/app-debug.apk
-```
+1. `iw list` shows P2P support on your Wi-Fi adapter (not all do — this fails silently
+   as "device never appears in Smart View").
+2. `sudo modprobe vkms && lsmod | grep vkms` — virtual output kernel module present.
 
 ## Usage
 
-1. Run `./target/release/kde-tablet-monitor`
-2. Configure resolution, bitrate, port (default 8888) in the left panel
-3. Click **START**
-4. A VKMS virtual display will be created and configured
-5. A PipeWire capture portal dialog appears — select the **VKMS output** (or the whole screen)
-6. Note the server IP shown in the UI
-7. On the Android tablet, enter the IP and tap **Connect**
+1. `sudo modprobe vkms`
+2. `./target/release/kde-second-screen`
+3. Click **Scan**.
+4. On the Samsung tablet: swipe down → **Smart View** → it should list your laptop.
+5. Tap the laptop in Smart View (PBC / push-button pairing — no PIN entry).
+6. The VKMS output appears in KDE Display Settings, positioned beside your primary
+   display; drag windows onto it.
 
-## Low-Latency Encoder Configuration
+## Samsung-specific correctness (why this variant exists)
 
-### Software (libx264): `preset=ultrafast tune=zerolatency profile=baseline` — no B-frames, inline headers.
+Samsung Smart View is a *certified* Miracast client and is picky. These are the gaps
+that, if cut, make the tablet either never list the source or silently freeze:
 
-### VAAPI (h264_vaapi): `rc_mode=CBR async_depth=1` — low-latency rate control, single-frame lookahead.
+- **WFD IE in P2P probe responses** (`src/wfd_ie.rs` + `src/p2p.rs`). The WFD Device
+  Information IE must be present in P2P probe responses/beacons. We set it both via the
+  NetworkManager `wfd-ies` connection setting **and** directly through the
+  `wpa_supplicant` control socket (`P2P_SET vendor_elem`) for probe-response (type 2)
+  and beacon (type 0) frames — the part NetworkManager does not expose over D-Bus.
+  `wfd_ie.rs` builds the exact 802.11 vendor IE (`0xDD | len | OUI 50:6F:9A | type 0x0A |
+  subelements`) and has a byte-exact unit test against a hand-worked fixture.
+- **Conservative, known-compatible video formats** (`src/wfd/params.rs`). We advertise
+  H.264 Constrained Baseline Profile, level 3.1/3.2, CEA 1280x720p30 and 1920x1080p30,
+  biased toward 1080p30. We send an explicit `wfd_audio_codecs: none` (a missing audio
+  line makes some sinks treat the message as malformed), `wfd_uibc_capability:
+  input_category=none` (touch/pen back-channel is out of scope), and
+  `wfd_content_protection: none`.
+- **RTP timestamp continuity** (`src/wfd/stream.rs`). The 90 kHz RTP clock is derived
+  from a strictly-monotonic frame counter advancing at the negotiated framerate, *not*
+  from wall-clock or per-frame PTS deltas that can jump on a dropped frame — a
+  discontinuous clock is a known Samsung freeze trigger.
+- **M4 format validation** (`src/wfd/rtsp.rs`). A `SET_PARAMETER` that imposes a
+  `wfd_video_formats` value we never advertised is rejected (RTSP 461). The M1–M5
+  request ordering is enforced by a state machine; out-of-order sink requests are
+  rejected so a broken client is diagnosable instead of stalling silently.
 
-### NVENC (h264_nvenc): `preset=llhp tune=ull rc=cbr b_ref_mode=0` — low-latency high-performance, no B-frames.
+## Where this diverges from the reference repos
 
-GOP = framerate (1-second interval). Short GOP avoids long decoder recovery after packet loss.
+The WFD/Miracast source logic follows **GNOME Network Displays** (`gnome-network-displays`),
+the shipped, tested implementation, for P2P IE handling, capability negotiation, and RTP
+payloading. Where a from-scratch choice and that reference disagreed, the reference's
+proven-against-real-hardware behavior was preferred (noted in code comments). The KWin
+virtual-output path is realized here via `kscreen-doctor` (VKMS) rather than a direct
+KWin D-Bus call, which is the practical, supported mechanism on KDE Plasma 6.
 
-## Testing on KDE Plasma Wayland
+## Manual verification checklist
 
-1. **Before running**: load VKMS (`sudo modprobe vkms`) and verify with `lsmod | grep vkms`
-2. **Check PipeWire**: `pw-cli list-objects | grep -i node`
-3. **Test capture**: run `kde-tablet-monitor`, click START — the portal dialog appears
-4. **Monitor encoder**: check `target/release/kde-tablet-monitor` logs for encoder name and frame stats
-5. **Network test**: `nc -v <tablet-ip> 8888` to verify connectivity
-6. **Check latency**: display a timer on the Linux desktop and photograph both screens
+1. `iw list` shows P2P support (P2P-GO / P2P-client) — else it fails as "never appears".
+2. `sudo modprobe vkms && lsmod | grep vkms`.
+3. Launch the app; confirm the VKMS output appears in KDE Display Settings *before*
+   opening Smart View.
+4. On the tablet: Smart View → confirm the laptop's hostname is listed.
+5. If not listed: check IE injection actually happened (the exact bytes sent via the
+   `wpa_supplicant` control socket are logged) before suspecting RTSP.
+6. Listed but pairing fails: check PBC vs PIN expectations on the Smart View prompt.
+7. Connects but picture never starts: check RTSP logs for the M-step it stalled at.
+8. Streams but freezes after a few seconds: check RTP PTS continuity in
+   `src/wfd/stream.rs` logs first — matches the known Samsung freeze pattern.
 
-## Latency Expectations
+## Tests
 
-| Segment | Latency |
-|---------|---------|
-| PipeWire capture | 1–2 frames (DMA-BUF) |
-| BGRZ → YUV420P | ~1 ms |
-| H.264 encode (ultrafast) | 3–8 ms |
-| TCP transport | 1–5 ms (local Wi-Fi) |
-| MediaCodec decode | 1–3 frames |
-| **Total end-to-end** | **50–150 ms** typical |
-
-**Factors that increase latency:**
-- Wi-Fi congestion (packet loss → decoder waits for next keyframe)
-- Software encoding (use VAAPI/NVENC if available)
-- Large resolutions (1440p+)
-- V-Sync on tablet display
-
-## Project Structure
-
-```
-├── Cargo.toml
-├── setup.sh
-├── src/
-│   ├── main.rs           # GUI entry point
-│   ├── app.rs            # egui application
-│   ├── capture.rs        # PipeWire screen capture
-│   ├── encoder.rs        # FFmpeg H.264 encoding
-│   ├── transport.rs      # TCP streaming
-│   ├── config.rs         # Settings
-│   └── virtual_display.rs # VKMS setup
-├── android/
-│   ├── app/
-│   │   └── src/main/
-│   │       ├── AndroidManifest.xml
-│   │       ├── res/layout/activity_main.xml
-│   │       └── java/com/example/wifidisplay/
-│   │           ├── MainActivity.kt
-│   │           └── TcpReceiver.kt
-│   ├── build.gradle.kts
-│   └── settings.gradle.kts
-└── README.md
+```bash
+cargo test
 ```
 
-## Wire Protocol
-
-| Offset | Size | Type | Description |
-|--------|------|------|-------------|
-| 0      | 4    | u32 LE | Total packet length (data + 9) |
-| 4      | 8    | u64 LE | Presentation timestamp (µs) |
-| 12     | 1    | u8     | Keyframe flag (0/1) |
-| 13     | N    | bytes  | Raw H.264 NAL unit data |
+Covers: byte-exact WFD vendor IE construction, WFD param bitmask (de)serialization,
+RTSP M1–M5 out-of-order rejection, and RTP FU-A fragmentation boundaries.
 
 ## License
 
